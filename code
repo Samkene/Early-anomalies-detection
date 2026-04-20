@@ -1,0 +1,367 @@
+import os
+import json
+import math
+import warnings
+from urllib.request import urlretrieve
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+from sklearn.metrics import mean_absolute_error, mean_squared_error, precision_recall_fscore_support
+from sklearn.preprocessing import StandardScaler
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from statsmodels.tsa.arima.model import ARIMA
+
+warnings.filterwarnings("ignore")
+np.random.seed(42)
+
+# -----------------------------
+# CONFIG
+# -----------------------------
+CSV_PATH = "/content/MSFT.csv"
+OUTDIR = "/content/chapter4_outputs"
+DATA_URL = "https://raw.githubusercontent.com/ZubayerOjhor/Stock_Price_Prediction_using_Stacked_LSTM-and-ARIMA/refs/heads/main/MSFT.csv"
+
+# -----------------------------
+# HELPERS
+# -----------------------------
+def download_if_needed(csv_path=CSV_PATH, url=DATA_URL):
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    if not os.path.exists(csv_path):
+        urlretrieve(url, csv_path)
+        print(f"Downloaded dataset to: {csv_path}")
+    else:
+        print(f"Using existing dataset: {csv_path}")
+
+def load_series(csv_path):
+    df = pd.read_csv(csv_path)
+    cols = {c.lower(): c for c in df.columns}
+
+    if "date" not in cols:
+        raise ValueError(f"CSV must contain a Date column. Found columns: {list(df.columns)}")
+
+    target_col = None
+    for candidate in ["close", "adj close", "adj_close", "value", "target"]:
+        if candidate in cols:
+            target_col = cols[candidate]
+            break
+
+    if target_col is None:
+        raise ValueError(
+            f"CSV must contain one of these numeric columns: Close, Adj Close, adj_close, Value, Target. "
+            f"Found columns: {list(df.columns)}"
+        )
+
+    out = df[[cols["date"], target_col]].copy()
+    out.columns = ["Date", "Close"]
+    out["Date"] = pd.to_datetime(out["Date"], errors="coerce")
+    out["Close"] = pd.to_numeric(out["Close"], errors="coerce")
+    out = out.dropna().sort_values("Date").reset_index(drop=True)
+    out = out[out["Close"] > 0].reset_index(drop=True)
+    out["log_close"] = np.log(out["Close"])
+    return out
+
+def derive_anomaly_labels(series, window=30, z_threshold=3.0, min_run=3):
+    roll_mean = series.rolling(window=window, min_periods=window).mean()
+    roll_std = series.rolling(window=window, min_periods=window).std()
+
+    upper = roll_mean + z_threshold * roll_std
+    lower = roll_mean - z_threshold * roll_std
+    raw = ((series > upper) | (series < lower)).fillna(False).astype(int)
+
+    labels = np.zeros(len(series), dtype=int)
+    run = 0
+    for i, val in enumerate(raw):
+        run = run + 1 if val == 1 else 0
+        if run >= min_run:
+            labels[i - min_run + 1 : i + 1] = 1
+    return pd.Series(labels, index=series.index, name="label")
+
+def chronological_split(df, train_frac=0.60, val_frac=0.10):
+    n = len(df)
+    train_end = int(n * train_frac)
+    val_end = int(n * (train_frac + val_frac))
+    train = df.iloc[:train_end].copy()
+    validation = df.iloc[train_end:val_end].copy()
+    test = df.iloc[val_end:].copy()
+    return train, validation, test
+
+def fit_arima(train_values, order=(0, 1, 0)):
+    return ARIMA(train_values, order=order).fit()
+
+def fit_ets(train_values):
+    return ExponentialSmoothing(
+        train_values,
+        trend="add",
+        damped_trend=True,
+        seasonal=None,
+        initialization_method="estimated",
+    ).fit(optimized=True)
+
+def evaluate_baselines(train_df, val_df):
+    train_values = train_df["log_close"]
+    val_values = val_df["log_close"]
+    results = []
+
+    try:
+        arima_model = fit_arima(train_values, order=(0, 1, 0))
+        arima_fc = pd.Series(arima_model.forecast(steps=len(val_df)), index=val_df.index)
+        arima_mae = mean_absolute_error(val_values, arima_fc)
+        arima_rmse = math.sqrt(mean_squared_error(val_values, arima_fc))
+        results.append({
+            "Model": "ARIMA(0,1,0)",
+            "Validation MAE": arima_mae,
+            "Validation RMSE": arima_rmse,
+            "model": arima_model,
+        })
+    except Exception:
+        pass
+
+    ets_model = fit_ets(train_values)
+    ets_fc = pd.Series(ets_model.forecast(steps=len(val_df)), index=val_df.index)
+    ets_mae = mean_absolute_error(val_values, ets_fc)
+    ets_rmse = math.sqrt(mean_squared_error(val_values, ets_fc))
+    results.append({
+        "Model": "Damped ETS",
+        "Validation MAE": ets_mae,
+        "Validation RMSE": ets_rmse,
+        "model": ets_model,
+    })
+
+    table = pd.DataFrame([{k: v for k, v in r.items() if k != "model"} for r in results]).sort_values("Validation RMSE")
+    best = sorted(results, key=lambda r: r["Validation RMSE"])[0]
+    return table, best
+
+def fit_selected_baseline(best_name, full_train):
+    if best_name == "ARIMA(0,1,0)":
+        return fit_arima(full_train, order=(0, 1, 0))
+    return fit_ets(full_train)
+
+def add_forecast_and_residuals(df, model, forecast_steps=None):
+    out = df.copy()
+
+    if hasattr(model, "fittedvalues") and forecast_steps is None:
+        fitted = np.asarray(model.fittedvalues).reshape(-1)
+        if len(fitted) < len(out):
+            pad = np.repeat(fitted[0], len(out) - len(fitted))
+            fitted = np.concatenate([pad, fitted])
+        out["forecast"] = fitted[-len(out):]
+    else:
+        fc = np.asarray(model.forecast(steps=forecast_steps if forecast_steps is not None else len(out))).reshape(-1)
+        out["forecast"] = fc[: len(out)]
+
+    out["residual"] = out["log_close"] - out["forecast"]
+    out["abs_residual"] = out["residual"].abs()
+    out["resid_score"] = out["abs_residual"]   # FIXED
+    return out
+
+def build_features(df):
+    feat = pd.DataFrame(index=df.index)
+    feat["log_close"] = df["log_close"]
+    feat["residual"] = df["residual"]
+    feat["abs_residual"] = df["abs_residual"]
+    feat["lag_1"] = df["residual"].shift(1)
+    feat["lag_5"] = df["residual"].shift(5)
+    feat["roll_mean_5"] = df["residual"].rolling(5).mean()
+    feat["roll_std_5"] = df["residual"].rolling(5).std()
+    feat["roll_mean_20"] = df["residual"].rolling(20).mean()
+    feat["roll_std_20"] = df["residual"].rolling(20).std()
+    feat["return_1"] = df["log_close"].diff(1)
+    feat["return_5"] = df["log_close"].diff(5)
+    return feat.replace([np.inf, -np.inf], np.nan).fillna(0)
+
+def detection_delay(y_true, y_pred):
+    anomaly_idx = np.where(y_true == 1)[0]
+    detection_idx = np.where((y_true == 1) & (y_pred == 1))[0]
+    if len(anomaly_idx) == 0 or len(detection_idx) == 0:
+        return None
+    return int(detection_idx[0] - anomaly_idx[0])
+
+def compute_metrics(y_true, y_pred):
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        y_true, y_pred, average="binary", zero_division=0
+    )
+    normal_mask = y_true == 0
+    far = float(y_pred[normal_mask].mean()) if normal_mask.any() else 0.0
+    delay = detection_delay(y_true, y_pred)
+    return {
+        "Precision": float(precision),
+        "Recall": float(recall),
+        "F1-score": float(f1),
+        "False Alarm Rate": far,
+        "Detection Delay": delay,
+    }
+
+def minmax(values, ref):
+    values = np.asarray(values)
+    ref = np.asarray(ref)
+    lo, hi = np.min(ref), np.max(ref)
+    if hi - lo == 0:
+        return np.zeros_like(values)
+    return (values - lo) / (hi - lo)
+
+# -----------------------------
+# MAIN PIPELINE
+# -----------------------------
+def run_pipeline(csv_path=CSV_PATH, outdir=OUTDIR):
+    os.makedirs(outdir, exist_ok=True)
+
+    download_if_needed(csv_path)
+    df = load_series(csv_path)
+    df["label"] = derive_anomaly_labels(df["log_close"])
+
+    train_df, val_df, test_df = chronological_split(df, train_frac=0.60, val_frac=0.10)
+
+    baseline_table, best = evaluate_baselines(train_df, val_df)
+    baseline_table.to_csv(os.path.join(outdir, "baseline_comparison.csv"), index=False)
+
+    train_val = pd.concat([train_df, val_df], axis=0).copy()
+    selected_model = fit_selected_baseline(best["Model"], train_val["log_close"])
+
+    tv_scored = add_forecast_and_residuals(train_val, selected_model)
+    test_scored = add_forecast_and_residuals(test_df.copy(), selected_model, forecast_steps=len(test_df))
+
+    val_resid = tv_scored.iloc[len(train_df):]["abs_residual"].copy()
+    residual_threshold = float(val_resid.quantile(0.99))
+    test_scored["resid_pred"] = (test_scored["resid_score"] >= residual_threshold).astype(int)
+
+    tv_features = build_features(tv_scored)
+    test_features = build_features(test_scored)
+
+    scaler = StandardScaler()
+    X_tv = scaler.fit_transform(tv_features)
+    X_test = scaler.transform(test_features)
+
+    if_model = IsolationForest(
+        n_estimators=300,
+        contamination=0.01,
+        random_state=42,
+    )
+    if_model.fit(X_tv)
+
+    tv_scores = -if_model.decision_function(X_tv)
+    test_scores = -if_model.decision_function(X_test)
+
+    if_threshold = float(np.quantile(tv_scores[len(train_df):], 0.99))
+    test_scored["if_score"] = test_scores
+    test_scored["if_pred"] = (test_scored["if_score"] >= if_threshold).astype(int)
+
+    resid_norm_tv = minmax(tv_scored["resid_score"].values, tv_scored["resid_score"].values)
+    if_norm_tv = minmax(tv_scores, tv_scores)
+    hybrid_tv = 0.5 * resid_norm_tv + 0.5 * if_norm_tv
+
+    resid_norm_test = minmax(test_scored["resid_score"].values, tv_scored["resid_score"].values)
+    if_norm_test = minmax(test_scored["if_score"].values, tv_scores)
+    test_scored["hybrid_score"] = 0.5 * resid_norm_test + 0.5 * if_norm_test
+
+    hybrid_threshold = float(np.quantile(hybrid_tv[len(train_df):], 0.99))
+    test_scored["hybrid_pred"] = (test_scored["hybrid_score"] >= hybrid_threshold).astype(int)
+
+    full_scored = pd.concat([train_df, val_df, test_df], axis=0).copy()
+    full_scored.to_csv(os.path.join(outdir, "chapter4_msft_full_series.csv"), index=False)
+    test_scored.to_csv(os.path.join(outdir, "chapter4_msft_test_output.csv"), index=False)
+
+    hybrid_export = test_scored[
+        [
+            "Date", "Close", "log_close", "label", "forecast", "residual",
+            "resid_score", "if_score", "hybrid_score", "resid_pred", "if_pred", "hybrid_pred"
+        ]
+    ].copy()
+    hybrid_export.to_csv(os.path.join(outdir, "chapter4_msft_hybrid_output.csv"), index=False)
+
+    y_true = test_scored["label"].values.astype(int)
+    metrics_rows = []
+    for model_name, pred_col in [
+        ("Statistical Residual Detector", "resid_pred"),
+        ("Isolation Forest", "if_pred"),
+        ("Hybrid Early Warning System", "hybrid_pred"),
+    ]:
+        metrics = compute_metrics(y_true, test_scored[pred_col].values.astype(int))
+        metrics_rows.append({"Model": model_name, **metrics})
+
+    metrics_df = pd.DataFrame(metrics_rows)
+    metrics_df.to_csv(os.path.join(outdir, "model_metrics.csv"), index=False)
+
+    summary = {
+        "total_observations": int(len(df)),
+        "total_anomalies": int(df["label"].sum()),
+        "train_size": int(len(train_df)),
+        "validation_size": int(len(val_df)),
+        "test_size": int(len(test_df)),
+        "selected_baseline": best["Model"],
+        "validation_baseline_mae": float(best["Validation MAE"]),
+        "validation_baseline_rmse": float(best["Validation RMSE"]),
+        "residual_threshold": residual_threshold,
+        "if_threshold": if_threshold,
+        "hybrid_threshold": hybrid_threshold,
+    }
+    with open(os.path.join(outdir, "run_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    plt.style.use("default")
+
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.plot(df["Date"], df["log_close"], linewidth=1.0, label="Log close")
+    anomaly_points = df[df["label"] == 1]
+    if not anomaly_points.empty:
+        ax.scatter(anomaly_points["Date"], anomaly_points["log_close"], s=16, label="Labelled anomalies")
+    ax.set_title("MSFT log-close series with labelled unusual patterns")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Log close")
+    ax.legend(frameon=False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(outdir, "fig_1_full_series.png"), dpi=200)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.bar(baseline_table["Model"], baseline_table["Validation RMSE"])
+    ax.set_title("Validation RMSE of statistical baselines")
+    ax.set_ylabel("RMSE")
+    ax.set_xlabel("Model")
+    fig.tight_layout()
+    fig.savefig(os.path.join(outdir, "fig_2_baseline_comparison.png"), dpi=200)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.plot(test_scored["Date"], test_scored["log_close"], label="Observed log close", linewidth=1)
+    ax.plot(test_scored["Date"], test_scored["forecast"], label="Forecast", linewidth=1)
+    ax.set_title(f"Observed vs forecast on the test segment ({best['Model']})")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Log close")
+    ax.legend(frameon=False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(outdir, "fig_3_test_forecast.png"), dpi=200)
+    plt.close(fig)
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 8), sharex=True)
+    axes[0].plot(test_scored["Date"], test_scored["resid_score"], linewidth=1)
+    axes[0].set_title("Residual anomaly score")
+    axes[1].plot(test_scored["Date"], test_scored["if_score"], linewidth=1)
+    axes[1].set_title("Isolation Forest anomaly score")
+    axes[2].plot(test_scored["Date"], test_scored["hybrid_score"], linewidth=1)
+    axes[2].set_title("Hybrid anomaly score")
+    axes[2].set_xlabel("Date")
+    fig.tight_layout()
+    fig.savefig(os.path.join(outdir, "fig_4_anomaly_scores.png"), dpi=200)
+    plt.close(fig)
+
+    metric_plot = metrics_df.set_index("Model")[["Precision", "Recall", "F1-score", "False Alarm Rate"]]
+    ax = metric_plot.plot(kind="bar", figsize=(10, 4))
+    ax.set_title("Performance comparison of standalone and hybrid models")
+    ax.set_ylabel("Score")
+    ax.set_xlabel("Model")
+    plt.xticks(rotation=15, ha="right")
+    plt.tight_layout()
+    plt.savefig(os.path.join(outdir, "fig_5_metrics.png"), dpi=200)
+    plt.close()
+
+    print("Run completed successfully.")
+    print(json.dumps(summary, indent=2))
+    print("\nModel metrics:\n", metrics_df.to_string(index=False))
+    print(f"\nOutputs saved to: {outdir}")
+
+# -----------------------------
+# RUN
+# -----------------------------
+run_pipeline(CSV_PATH, OUTDIR)
